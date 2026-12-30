@@ -16,6 +16,16 @@ Configuring low-latency bare-metal Kubernetes or KubeVirt workloads is notorious
 
 ---
 
+## Installation
+
+Install via [Krew](https://krew.sigs.k8s.io/):
+
+```bash
+kubectl krew install cpu-pin
+```
+
+---
+
 ## Usage
 
 ```bash
