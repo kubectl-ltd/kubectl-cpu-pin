@@ -77,7 +77,11 @@ func writeTable(w io.Writer, rep types.Report, nc bool) {
 	}
 
 	if len(rep.Throttled) > 0 {
-		fmt.Fprintf(w, "\n%s\n", colorize(nc, cBold, "3. LIVE KUBELET cADVISOR CFS CPU THROTTLING (NO PROMETHEUS REQUIRED)"))
+		hdr := "3. LIVE KUBELET cADVISOR CFS CPU THROTTLING (NO PROMETHEUS REQUIRED)"
+		if rep.SampleWindow != "" {
+			hdr += fmt.Sprintf(" [%s]", rep.SampleWindow)
+		}
+		fmt.Fprintf(w, "\n%s\n", colorize(nc, cBold, hdr))
 		tw2 := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw2, "NAMESPACE\tPOD\tCONTAINER\tNODE\tTHROTTLED %\tPERIODS")
 		for _, t := range rep.Throttled {

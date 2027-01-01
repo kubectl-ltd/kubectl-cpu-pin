@@ -60,6 +60,7 @@ type Finding struct {
 type Report struct {
 	ClusterContext string           `json:"clusterContext"`
 	GeneratedAt    string           `json:"generatedAt"`
+	SampleWindow   string           `json:"sampleWindow,omitempty"`
 	Nodes          []NodeCPUSummary `json:"nodes"`
 	Workloads      []PinnedWorkload `json:"workloads,omitempty"`
 	Throttled      []ThrottleStat   `json:"throttledContainers,omitempty"`

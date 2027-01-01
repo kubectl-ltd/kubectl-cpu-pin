@@ -16,16 +16,23 @@ import (
 const DocURLCPU = "https://kubectl.ltd/kubernetes-cpu-pinning-irq-isolation-low-latency.html"
 
 type ClusterSnapshot struct {
-	ContextName string
-	Nodes       []kube.Node
-	Pods        []kube.Pod
-	NodeConfigz map[string]*kube.KubeletConfigz
-	NodeMetrics map[string]string // raw Prometheus exposition text from /proxy/metrics/cadvisor
+	ContextName      string
+	Nodes            []kube.Node
+	Pods             []kube.Pod
+	NodeConfigz      map[string]*kube.KubeletConfigz
+	NodeMetrics      map[string]string // raw Prometheus exposition text from /proxy/metrics/cadvisor
+	NodeMetricsAfter map[string]string // optional second cAdvisor sample for live delta window
+	SampleWindow     string
 }
 
 type Options struct {
 	Namespace         string
+	NodeFilter        string
 	ThrottleThreshold float64
+}
+
+type ctrKey struct {
+	ns, pod, container string
 }
 
 var (
@@ -33,21 +40,30 @@ var (
 	labelRegex  = regexp.MustCompile(`([a-zA-Z0-9_]+)="([^"]*)"`)
 )
 
-// Analyze inspects Kubelet CPUManager/TopologyManager policies, HugePages, Pod pinning eligibility,
-// and live cAdvisor CFS CPU throttling metrics.
+// Analyze inspects Kubelet CPUManager/TopologyManager policies, HugePages, Pod & native-sidecar
+// pinning eligibility, and live/cumulative cAdvisor CFS CPU throttling metrics.
 func Analyze(snap ClusterSnapshot, opts Options) types.Report {
 	if opts.ThrottleThreshold <= 0 {
 		opts.ThrottleThreshold = 5.0
 	}
 
+	sampleLabel := snap.SampleWindow
+	if sampleLabel == "" && len(snap.NodeMetricsAfter) > 0 {
+		sampleLabel = "live delta"
+	}
+
 	report := types.Report{
 		ClusterContext: snap.ContextName,
 		GeneratedAt:    time.Now().UTC().Format(time.RFC3339),
+		SampleWindow:   sampleLabel,
 	}
 
 	hp1GiUsedByNode := map[string]int{}
 	for _, pod := range snap.Pods {
 		if pod.Spec.NodeName == "" || pod.Status.Phase == "Succeeded" || pod.Status.Phase == "Failed" {
+			continue
+		}
+		if opts.NodeFilter != "" && pod.Spec.NodeName != opts.NodeFilter {
 			continue
 		}
 		for _, c := range pod.Spec.Containers {
@@ -59,6 +75,9 @@ func Analyze(snap ClusterSnapshot, opts Options) types.Report {
 
 	nodeMap := map[string]types.NodeCPUSummary{}
 	for _, n := range snap.Nodes {
+		if opts.NodeFilter != "" && n.Metadata.Name != opts.NodeFilter {
+			continue
+		}
 		ns := types.NodeCPUSummary{
 			Name:                  n.Metadata.Name,
 			CPUCapacity:           n.Status.Capacity["cpu"],
@@ -135,10 +154,13 @@ func Analyze(snap ClusterSnapshot, opts Options) types.Report {
 		}
 	}
 
-	// Pod-level CPU Pinning eligibility & "fake-pinned" linter
+	// Pod-level CPU Pinning eligibility, native sidecar traps & "fake-pinned" linter
 	pinnedCountByNode := map[string]int{}
 	for _, pod := range snap.Pods {
 		if opts.Namespace != "" && pod.Metadata.Namespace != opts.Namespace {
+			continue
+		}
+		if opts.NodeFilter != "" && pod.Spec.NodeName != opts.NodeFilter {
 			continue
 		}
 		if pod.Status.Phase != "Running" && pod.Status.Phase != "Pending" {
@@ -147,14 +169,19 @@ func Analyze(snap ClusterSnapshot, opts Options) types.Report {
 
 		podRef := fmt.Sprintf("Pod/%s/%s", pod.Metadata.Namespace, pod.Metadata.Name)
 		wantsPinning := hasLowLatencyIntent(pod)
-		isGuaranteedInteger := pod.Status.QOSClass == "Guaranteed" && allContainersIntegerCPU(pod)
+		mainContainersInteger := mainContainersAllIntegerCPU(pod)
+		badSidecars := findUnpinnedNativeSidecars(pod)
+		isGuaranteedInteger := pod.Status.QOSClass == "Guaranteed" && mainContainersInteger && len(badSidecars) == 0
+		hasSidecarTrap := pod.Status.QOSClass == "Guaranteed" && mainContainersInteger && len(badSidecars) > 0
 		ns, onKnownNode := nodeMap[pod.Spec.NodeName]
 
-		if wantsPinning || isGuaranteedInteger {
+		if wantsPinning || isGuaranteedInteger || hasSidecarTrap {
 			reqCPU, limCPU, hp1G := summarizePodCPU(pod)
 			pinStatus := "PINNED"
 
-			if !isGuaranteedInteger {
+			if hasSidecarTrap {
+				pinStatus = "SHARED_POOL (SIDECAR_TRAP)"
+			} else if !isGuaranteedInteger {
 				pinStatus = "SHARED_POOL (MISCONFIGURED)"
 			} else if onKnownNode && ns.CPUManagerPolicy == "none" {
 				pinStatus = "SHARED_POOL (NODE_POLICY_NONE)"
@@ -173,6 +200,21 @@ func Analyze(snap ClusterSnapshot, opts Options) types.Report {
 				PinStatus:   pinStatus,
 				HugePages1G: hp1G,
 			})
+		}
+
+		if (wantsPinning || mainContainersInteger) && len(badSidecars) > 0 {
+			for _, sc := range badSidecars {
+				req := sc.Resources.Requests["cpu"]
+				lim := sc.Resources.Limits["cpu"]
+				report.Findings = append(report.Findings, types.Finding{
+					Severity:       types.SeverityCritical,
+					Code:           "CPU_PINNING_SIDECAR_UNPINNED",
+					Resource:       podRef + " (initContainer/" + sc.Name + ")",
+					Message:        fmt.Sprintf("Native sidecar initContainer (restartPolicy=Always) uses non-integer CPU (%s/%s), preventing Static CPUManager from pinning exclusive cores for this Pod.", emptyVal(req), emptyVal(lim)),
+					Recommendation: "Assign identical whole-integer CPU requests == limits to native sidecars, or disable fractional sidecar injection on pinned workloads.",
+					DocURL:         DocURLCPU,
+				})
+			}
 		}
 
 		if wantsPinning {
@@ -215,16 +257,35 @@ func Analyze(snap ClusterSnapshot, opts Options) types.Report {
 		report.Nodes[i].PinnedPodCount = pinnedCountByNode[report.Nodes[i].Name]
 	}
 
-	// Live Kubelet cAdvisor CFS CPU throttling analysis
-	for nodeName, rawMetrics := range snap.NodeMetrics {
-		stats := parseCAdvisorThrottling(nodeName, rawMetrics, opts.Namespace, opts.ThrottleThreshold)
-		report.Throttled = append(report.Throttled, stats...)
+	// Live Kubelet cAdvisor CFS CPU throttling analysis (real-time delta window or cumulative)
+	if len(snap.NodeMetricsAfter) > 0 {
+		for nodeName, afterRaw := range snap.NodeMetricsAfter {
+			if opts.NodeFilter != "" && nodeName != opts.NodeFilter {
+				continue
+			}
+			beforeRaw := snap.NodeMetrics[nodeName]
+			stats := parseCAdvisorDelta(nodeName, beforeRaw, afterRaw, opts.Namespace, opts.ThrottleThreshold)
+			report.Throttled = append(report.Throttled, stats...)
+		}
+	} else {
+		for nodeName, rawMetrics := range snap.NodeMetrics {
+			if opts.NodeFilter != "" && nodeName != opts.NodeFilter {
+				continue
+			}
+			stats := parseCAdvisorThrottling(nodeName, rawMetrics, opts.Namespace, opts.ThrottleThreshold)
+			report.Throttled = append(report.Throttled, stats...)
+		}
 	}
+
 	sort.Slice(report.Throttled, func(i, j int) bool {
 		return report.Throttled[i].ThrottledPct > report.Throttled[j].ThrottledPct
 	})
 	report.Summary.ThrottledContainers = len(report.Throttled)
 
+	windowNote := ""
+	if report.SampleWindow != "" {
+		windowNote = fmt.Sprintf(" over %s", report.SampleWindow)
+	}
 	for _, th := range report.Throttled {
 		sev := types.SeverityWarning
 		if th.ThrottledPct >= 25.0 {
@@ -234,7 +295,7 @@ func Analyze(snap ClusterSnapshot, opts Options) types.Report {
 			Severity:       sev,
 			Code:           "CFS_CPU_THROTTLING",
 			Resource:       fmt.Sprintf("Pod/%s/%s (%s)", th.Namespace, th.Pod, th.Container),
-			Message:        fmt.Sprintf("Container is experiencing %.1f%% CFS CPU throttling on node %s (%.0f/%.0f periods throttled).", th.ThrottledPct, th.Node, th.ThrottledPeriods, th.PeriodsTotal),
+			Message:        fmt.Sprintf("Container is experiencing %.1f%% CFS CPU throttling%s on node %s (%.0f/%.0f periods throttled).", th.ThrottledPct, windowNote, th.Node, th.ThrottledPeriods, th.PeriodsTotal),
 			Recommendation: "Raise/remove CFS CPU limits for bursty services, or switch latency-critical pods to Guaranteed whole-integer CPUs.",
 			DocURL:         DocURLCPU,
 		})
@@ -280,22 +341,40 @@ func hasLowLatencyIntent(pod kube.Pod) bool {
 	return false
 }
 
-func allContainersIntegerCPU(pod kube.Pod) bool {
+func isNativeSidecar(c kube.Container) bool {
+	return c.RestartPolicy != nil && strings.EqualFold(*c.RestartPolicy, "Always")
+}
+
+func isIntegerEqualCPU(c kube.Container) bool {
+	req := c.Resources.Requests["cpu"]
+	lim := c.Resources.Limits["cpu"]
+	if req == "" || lim == "" || req != lim || strings.HasSuffix(lim, "m") {
+		return false
+	}
+	n, err := strconv.Atoi(lim)
+	return err == nil && n > 0
+}
+
+func mainContainersAllIntegerCPU(pod kube.Pod) bool {
 	if len(pod.Spec.Containers) == 0 {
 		return false
 	}
 	for _, c := range pod.Spec.Containers {
-		req := c.Resources.Requests["cpu"]
-		lim := c.Resources.Limits["cpu"]
-		if req == "" || lim == "" || req != lim || strings.HasSuffix(lim, "m") {
-			return false
-		}
-		n, err := strconv.Atoi(lim)
-		if err != nil || n <= 0 {
+		if !isIntegerEqualCPU(c) {
 			return false
 		}
 	}
 	return true
+}
+
+func findUnpinnedNativeSidecars(pod kube.Pod) []kube.Container {
+	var bad []kube.Container
+	for _, ic := range pod.Spec.InitContainers {
+		if isNativeSidecar(ic) && !isIntegerEqualCPU(ic) {
+			bad = append(bad, ic)
+		}
+	}
+	return bad
 }
 
 func summarizePodCPU(pod kube.Pod) (req, lim, hp1G string) {
@@ -315,10 +394,9 @@ func summarizePodCPU(pod kube.Pod) (req, lim, hp1G string) {
 	return req, lim, hp1G
 }
 
-func parseCAdvisorThrottling(nodeName, raw, nsFilter string, thresholdPct float64) []types.ThrottleStat {
-	type key struct{ ns, pod, container string }
-	periods := map[key]float64{}
-	throttled := map[key]float64{}
+func extractCAdvisorCounters(raw, nsFilter string) (periods, throttled map[ctrKey]float64) {
+	periods = map[ctrKey]float64{}
+	throttled = map[ctrKey]float64{}
 
 	sc := bufio.NewScanner(strings.NewReader(raw))
 	for sc.Scan() {
@@ -346,14 +424,18 @@ func parseCAdvisorThrottling(nodeName, raw, nsFilter string, thresholdPct float6
 		if nsFilter != "" && ns != nsFilter {
 			continue
 		}
-		k := key{ns: ns, pod: pod, container: ctr}
+		k := ctrKey{ns: ns, pod: pod, container: ctr}
 		if metricName == "container_cpu_cfs_periods_total" {
 			periods[k] += val
 		} else if metricName == "container_cpu_cfs_throttled_periods_total" {
 			throttled[k] += val
 		}
 	}
+	return periods, throttled
+}
 
+func parseCAdvisorThrottling(nodeName, raw, nsFilter string, thresholdPct float64) []types.ThrottleStat {
+	periods, throttled := extractCAdvisorCounters(raw, nsFilter)
 	var out []types.ThrottleStat
 	for k, tot := range periods {
 		if tot < 20 {
@@ -376,9 +458,43 @@ func parseCAdvisorThrottling(nodeName, raw, nsFilter string, thresholdPct float6
 	return out
 }
 
+func parseCAdvisorDelta(nodeName, beforeRaw, afterRaw, nsFilter string, thresholdPct float64) []types.ThrottleStat {
+	pBefore, tBefore := extractCAdvisorCounters(beforeRaw, nsFilter)
+	pAfter, tAfter := extractCAdvisorCounters(afterRaw, nsFilter)
+
+	var out []types.ThrottleStat
+	for k, totAfter := range pAfter {
+		dTot := totAfter - pBefore[k]
+		dTh := tAfter[k] - tBefore[k]
+		if dTot < 5 || dTh < 0 {
+			continue
+		}
+		pct := (dTh / dTot) * 100.0
+		if pct >= thresholdPct {
+			out = append(out, types.ThrottleStat{
+				Namespace:        k.ns,
+				Pod:              k.pod,
+				Container:        k.container,
+				Node:             nodeName,
+				PeriodsTotal:     dTot,
+				ThrottledPeriods: dTh,
+				ThrottledPct:     pct,
+			})
+		}
+	}
+	return out
+}
+
 func nonZero(v string) string {
 	if v == "" || v == "0" {
 		return ""
+	}
+	return v
+}
+
+func emptyVal(v string) string {
+	if v == "" {
+		return "unset"
 	}
 	return v
 }

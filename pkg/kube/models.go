@@ -32,12 +32,14 @@ type ObjectMeta struct {
 type PodSpec struct {
 	NodeName         string      `json:"nodeName"`
 	RuntimeClassName *string     `json:"runtimeClassName"`
+	InitContainers   []Container `json:"initContainers"`
 	Containers       []Container `json:"containers"`
 }
 
 type Container struct {
-	Name      string               `json:"name"`
-	Resources ResourceRequirements `json:"resources"`
+	Name          string               `json:"name"`
+	RestartPolicy *string              `json:"restartPolicy,omitempty"`
+	Resources     ResourceRequirements `json:"resources"`
 }
 
 type ResourceRequirements struct {

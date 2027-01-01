@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/kubectl-ltd/kubectl-cpu-pin/pkg/analyzer"
 	"github.com/kubectl-ltd/kubectl-cpu-pin/pkg/demo"
@@ -12,15 +13,18 @@ import (
 	"github.com/kubectl-ltd/kubectl-cpu-pin/pkg/render"
 )
 
-var Version = "0.1.0"
+var Version = "0.2.0"
 
 func main() {
 	var (
 		kubeconfig        string
 		kubecontext       string
 		namespace         string
+		nodeFilter        string
 		outputFormat      string
 		throttleThreshold float64
+		sampleWindow      time.Duration
+		strictMode        bool
 		noColor           bool
 		runDemo           bool
 		showVersion       bool
@@ -31,9 +35,12 @@ func main() {
 	fs.StringVar(&kubecontext, "context", "", "Kubernetes context override")
 	fs.StringVar(&namespace, "n", "", "Inspect a specific namespace (default: all namespaces)")
 	fs.StringVar(&namespace, "namespace", "", "Inspect a specific namespace (default: all namespaces)")
+	fs.StringVar(&nodeFilter, "node", "", "Filter audit to a single Kubernetes node name")
 	fs.StringVar(&outputFormat, "o", "table", "Output format: table | json | markdown")
 	fs.StringVar(&outputFormat, "output", "table", "Output format: table | json | markdown")
 	fs.Float64Var(&throttleThreshold, "throttle-threshold", 5.0, "Minimum CFS CPU throttling percentage to flag")
+	fs.DurationVar(&sampleWindow, "sample", 0, "Live cAdvisor CFS throttling sample window (e.g. 3s or 5s) for real-time delta instead of cumulative average")
+	fs.BoolVar(&strictMode, "strict", false, "Exit with code 1 when CRITICAL CPU pinning or throttling findings exist (CI/preflight mode)")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI color output")
 	fs.BoolVar(&runDemo, "demo", false, "Run against built-in sample Bare-Metal HFT cluster")
 	fs.BoolVar(&showVersion, "version", false, "Print version information")
@@ -64,7 +71,7 @@ Flags:
 		snap = demo.Snapshot()
 	} else {
 		var err error
-		snap, err = collectLiveSnapshot(kubeconfig, kubecontext, namespace)
+		snap, err = collectLiveSnapshot(kubeconfig, kubecontext, namespace, nodeFilter, sampleWindow)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error connecting to Kubernetes cluster: %v\nTip: Run 'kubectl cpu-pin --demo' to preview sample output.\n", err)
 			os.Exit(1)
@@ -73,6 +80,7 @@ Flags:
 
 	rep := analyzer.Analyze(snap, analyzer.Options{
 		Namespace:         namespace,
+		NodeFilter:        nodeFilter,
 		ThrottleThreshold: throttleThreshold,
 	})
 
@@ -80,9 +88,13 @@ Flags:
 		fmt.Fprintf(os.Stderr, "Error rendering output: %v\n", err)
 		os.Exit(1)
 	}
+
+	if strictMode && rep.Summary.CriticalCount > 0 {
+		os.Exit(1)
+	}
 }
 
-func collectLiveSnapshot(kubeconfig, kubecontext, namespace string) (analyzer.ClusterSnapshot, error) {
+func collectLiveSnapshot(kubeconfig, kubecontext, namespace, nodeFilter string, sampleWindow time.Duration) (analyzer.ClusterSnapshot, error) {
 	client, err := kube.NewClient(kubeconfig, kubecontext)
 	if err != nil {
 		return analyzer.ClusterSnapshot{}, err
@@ -110,11 +122,18 @@ func collectLiveSnapshot(kubeconfig, kubecontext, namespace string) (analyzer.Cl
 	}
 	snap.Pods = podList.Items
 
+	var targetNodes []kube.Node
+	for _, n := range snap.Nodes {
+		if nodeFilter == "" || n.Metadata.Name == nodeFilter {
+			targetNodes = append(targetNodes, n)
+		}
+	}
+
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
 
-	for _, n := range snap.Nodes {
+	for _, n := range targetNodes {
 		nodeName := n.Metadata.Name
 		wg.Add(1)
 		go func() {
@@ -137,6 +156,30 @@ func collectLiveSnapshot(kubeconfig, kubecontext, namespace string) (analyzer.Cl
 		}()
 	}
 	wg.Wait()
+
+	if sampleWindow > 0 && len(targetNodes) > 0 {
+		fmt.Fprintf(os.Stderr, "Sampling live Kubelet cAdvisor CFS CPU throttling over %s...\n", sampleWindow)
+		time.Sleep(sampleWindow)
+		snap.NodeMetricsAfter = map[string]string{}
+		snap.SampleWindow = fmt.Sprintf("%s live delta", sampleWindow)
+
+		for _, n := range targetNodes {
+			nodeName := n.Metadata.Name
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				if raw, err := client.GetRaw(fmt.Sprintf("/api/v1/nodes/%s/proxy/metrics/cadvisor", nodeName)); err == nil {
+					mu.Lock()
+					snap.NodeMetricsAfter[nodeName] = string(raw)
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+	}
 
 	return snap, nil
 }

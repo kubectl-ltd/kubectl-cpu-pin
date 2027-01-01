@@ -1,6 +1,6 @@
 # ⚡ `kubectl cpu-pin`
 
-**Inspect Kubernetes Static `CPUManager` pinning, NUMA `TopologyManager` alignment, `1Gi` HugePages, and live Kubelet cAdvisor CFS CPU throttling — without Prometheus.**
+**Official Kubernetes Krew Plugin to inspect Static `CPUManager` pinning, NUMA `TopologyManager` alignment, native sidecar traps, `1Gi` HugePages, and live Kubelet cAdvisor CFS CPU throttling — without Prometheus.**
 
 Built & maintained by **[KubeCTL Ltd](https://kubectl.ltd)**.
 
@@ -11,17 +11,23 @@ Built & maintained by **[KubeCTL Ltd](https://kubectl.ltd)**.
 Configuring low-latency bare-metal Kubernetes or KubeVirt workloads is notoriously error-prone:
 
 1. **Verifies live Kubelet policies (`/proxy/configz`):** Checks `cpuManagerPolicy` (`static` vs `none`), `full-pcpus-only`, `topologyManagerPolicy` (`single-numa-node`), and `reservedSystemCPUs` on every node.
-2. **Catches "fake-pinned" Pods:** Flags latency-sensitive Pods silently pushed into the shared CFS pool due to `Burstable` QoS or fractional millicore CPU limits (`2500m` instead of integer `3`).
-3. **Live CFS CPU Throttling without Prometheus (`/proxy/metrics/cadvisor`):** Scrapes `container_cpu_cfs_throttled_periods_total` directly from Kubelet to surface throttled containers immediately.
+2. **Catches "fake-pinned" Pods & Native Sidecar traps:** Flags latency-sensitive Pods silently pushed into the shared CFS pool due to `Burstable` QoS, fractional millicore CPU limits (`2500m` instead of integer `3`), or Kubernetes 1.29+ native sidecar `initContainers` (`restartPolicy: Always`) using fractional CPU (`500m`).
+3. **Real-Time & Cumulative CFS CPU Throttling without Prometheus (`/proxy/metrics/cadvisor`):** Scrapes `container_cpu_cfs_throttled_periods_total` directly from Kubelet — either instantaneously or over a live delta window (`--sample 3s`) to expose active throttling spikes on long-running containers.
 
 ---
 
 ## Installation
 
-Install via [Krew](https://krew.sigs.k8s.io/):
+Install via [Krew](https://krew.sigs.k8s.io/) (recommended):
 
 ```bash
 kubectl krew install cpu-pin
+```
+
+Or via Homebrew (macOS & Linux):
+
+```bash
+brew install kubectl-ltd/tap/kubectl-cpu-pin
 ```
 
 ---
@@ -32,8 +38,14 @@ kubectl krew install cpu-pin
 # Audit current cluster
 kubectl cpu-pin
 
-# Filter by namespace and throttling threshold (%)
-kubectl cpu-pin -n trading --throttle-threshold 3.0
+# Measure real-time CFS CPU throttling delta over a 3-second window
+kubectl cpu-pin --sample 3s
+
+# Scope audit to a single bare-metal node or namespace
+kubectl cpu-pin --node bm-epyc-01 -n trading --throttle-threshold 3.0
+
+# CI / Preflight gate (exits 1 if any CRITICAL findings exist)
+kubectl cpu-pin --strict
 
 # Export JSON or Markdown
 kubectl cpu-pin -o json
@@ -47,5 +59,5 @@ kubectl cpu-pin --demo
 
 ## Reference Blueprint
 
-- **[Kubernetes CPU Pinning, IRQ Isolation & High-Frequency Tuning (2026)](https://kubectl.ltd/kubernetes-cpu-pinning-irq-isolation-low-latency.html)**
+- **[Kubernetes CPU Pinning, IRQ Isolation & High-Frequency Tuning (2027)](https://kubectl.ltd/kubernetes-cpu-pinning-irq-isolation-low-latency.html)**
 - **[kubectl-cpu-pin Documentation](https://kubectl.ltd/kubectl-cpu-pin.html)**
